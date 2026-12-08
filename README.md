@@ -35,7 +35,13 @@ It installs into `~/.config/quickshell/caelestia`, copying the system config the
 - Registering the tab modifies `Content.qml`. The original is saved as `.bak`, and restoring it is part of the uninstaller.
 - The install hooks into the existing **Weather** dashboard tab (the Notes component is added right after it). If your `Content.qml` doesn't have the stock weather tab, the installer will refuse to run — install caelestia-shell unmodified first.
 - Typing in Notes needs the dashboard to accept keyboard focus, so the installer adds one condition to `ContentWindow.qml`. The whole dashboard now grabs focus while open.
-- Your notes are saved to `~/.local/state/caelestia/notes_tab.json`.
+- Each note is saved as its own markdown file in `~/.local/state/caelestia/notes/`, with the
+  title and timestamps in a small frontmatter block at the top. You can open, grep or sync that
+  folder with anything else (Obsidian, git, Syncthing). Files you drop in there show up as notes,
+  using the first heading as the title if there's no frontmatter. Edits made outside the shell
+  are picked up when the tab reloads (restart the shell if they don't appear).
+- Coming from v1: your `notes_tab.json` is converted on first launch and kept as
+  `notes_tab.json.bak`.
 - The body editor has an **Edit/Preview** toggle. Preview renders your note as markdown
   (`**bold**`, `*italic*`, `` `code` ``, `# headings`, `- lists`, `[links](url)`) while
   the note stays plain text on disk.

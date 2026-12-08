@@ -1,10 +1,12 @@
 import QtQuick
 import QtQuick.Layouts
+import Quickshell
 import Quickshell.Io
 import Caelestia.Config
 import Caelestia.I18n
 import qs.components
 import qs.components.controls
+import qs.components.effects
 import qs.services
 import qs.utils
 
@@ -41,26 +43,236 @@ Item {
         return out;
     }
 
+    // Display helpers for the list and editor. They only format text for the view.
+    function stamp(ms: real): string {
+        const d = new Date(ms);
+        const now = new Date();
+        if (d.toDateString() === now.toDateString())
+            return d.toLocaleTimeString(Qt.locale(), "hh:mm");
+        return d.toLocaleDateString(Qt.locale(), d.getFullYear() === now.getFullYear() ? "d MMM" : "d MMM yyyy");
+    }
+
+    // The body as one line of plain text, without markdown markers, for list previews.
+    function snippet(body: string): string {
+        return body.replace(/^\s*```.*$/gm, "").replace(/^\s{0,3}(#{1,6}|>+|[-*+]\s\[[ xX]\]|[-*+]|\d+[.)])\s+/gm, "").replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_~`]/g, "").replace(/\s+/g, " ").trim();
+    }
+
+    function wordCount(body: string): int {
+        const t = body.trim();
+        return t ? t.split(/\s+/).length : 0;
+    }
+
+    // Each note is its own markdown file, named by its id, with a small frontmatter block:
+    //
+    //   ---
+    //   title: "Shopping"
+    //   created: 2026-12-08T10:00:00.000Z
+    //   updated: 2026-12-08T10:05:00.000Z
+    //   ---
+    //   body...
+    //
+    // Frontmatter keys we don't use (tags from Obsidian, say) are kept as they are.
+    readonly property string stateDir: decodeURIComponent(String(Paths.state).replace(/^file:\/\//, ""))
+    readonly property string notesDir: `${root.stateDir}/notes`
+    readonly property string legacyFile: `${root.stateDir}/notes_tab.json`
+
+    // Ids of notes with changes not yet written to disk.
+    property var dirty: ({})
+
+    // Prints every note as <RS>name<US>mtime<US>contents. With no notes but a v1
+    // notes_tab.json present, prints <GS> and the JSON instead so it can be migrated.
+    readonly property string loadScript: 'mkdir -p "$1" || exit 1\n'
+        + 'n=0\n'
+        + 'for f in "$1"/*.md; do\n'
+        + '  [ -f "$f" ] || continue\n'
+        + '  n=1\n'
+        + '  printf "\\036%s\\037%s\\037" "${f##*/}" "$(stat -c %Y "$f")"\n'
+        + '  cat "$f"\n'
+        + 'done\n'
+        + 'if [ "$n" = 0 ] && [ -f "$2" ]; then printf "\\035"; cat "$2"; fi\n'
+
+    function unquote(v: string): string {
+        v = v.trim();
+        if (v.startsWith('"')) {
+            try {
+                return JSON.parse(v);
+            } catch (e) {
+                return v.slice(1, -1);
+            }
+        }
+        if (v.length >= 2 && v.startsWith("'") && v.endsWith("'"))
+            return v.slice(1, -1).replace(/''/g, "'");
+        return v;
+    }
+
+    function parseNote(name: string, mtime: real, raw: string): var {
+        const text = raw.replace(/\r\n/g, "\n");
+        const id = name.replace(/\.md$/, "");
+        const extra = [];
+        let body = text;
+        let title = "";
+        let hasTitle = false;
+        let created = 0;
+        let updated = 0;
+
+        const m = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text);
+        if (m) {
+            body = text.slice(m[0].length);
+            for (const line of m[1].split("\n")) {
+                const kv = /^(\w+):\s*(.*)$/.exec(line);
+                if (kv && kv[1] === "title") {
+                    title = root.unquote(kv[2]);
+                    hasTitle = true;
+                } else if (kv && kv[1] === "created") {
+                    created = Date.parse(root.unquote(kv[2])) || 0;
+                } else if (kv && kv[1] === "updated") {
+                    updated = Date.parse(root.unquote(kv[2])) || 0;
+                } else {
+                    extra.push(line);
+                }
+            }
+        }
+
+        // Files written by hand: take the first heading as the title, else the file name.
+        if (!hasTitle) {
+            const h = /^#{1,6}\s+(.+)$/m.exec(body);
+            title = h ? h[1].trim() : id;
+        }
+        if (!updated)
+            updated = mtime || Date.now();
+        if (!created)
+            created = /^\d{12,}$/.test(id) ? Number(id) : updated;
+
+        return {
+            id,
+            title,
+            body,
+            created,
+            updated,
+            extra
+        };
+    }
+
+    function serialise(note: var): string {
+        const head = [`title: ${JSON.stringify(note.title)}`, `created: ${new Date(note.created).toISOString()}`, `updated: ${new Date(note.updated).toISOString()}`].concat(note.extra || []);
+        return `---\n${head.join("\n")}\n---\n${note.body}`;
+    }
+
+    function notePath(id: string): string {
+        return `${root.notesDir}/${id}.md`;
+    }
+
+    function writeNote(note: var): void {
+        const w = writerComponent.createObject(root, {
+            path: root.notePath(note.id)
+        });
+        w.setText(root.serialise(note));
+        w.destroy();
+    }
+
+    function markDirty(id: string): void {
+        root.dirty[id] = true;
+        saveTimer.restart();
+    }
+
+    function flush(): void {
+        saveTimer.stop();
+        const ids = Object.keys(root.dirty);
+        root.dirty = {};
+        for (const id of ids) {
+            const note = root.notes.find(n => n.id === id);
+            if (note)
+                root.writeNote(note);
+        }
+    }
+
+    function applyNotes(list: var): void {
+        const selId = root.selectedNote ? root.selectedNote.id : null;
+        root.notes = list;
+        root.selectedIndex = selId === null ? -1 : list.findIndex(n => n.id === selId);
+    }
+
+    function parseDump(out: string): void {
+        if (out.charAt(0) === "\x1d") {
+            root.migrate(out.slice(1));
+            return;
+        }
+        const list = [];
+        for (const rec of out.split("\x1e")) {
+            const a = rec.indexOf("\x1f");
+            const b = a < 0 ? -1 : rec.indexOf("\x1f", a + 1);
+            if (b < 0)
+                continue;
+            list.push(root.parseNote(rec.slice(0, a), Number(rec.slice(a + 1, b)) * 1000, rec.slice(b + 1)));
+        }
+        list.sort((x, y) => y.created - x.created);
+        root.applyNotes(list);
+    }
+
+    // One-off move from v1's notes_tab.json. The JSON is kept as notes_tab.json.bak.
+    function migrate(json: string): void {
+        let data;
+        try {
+            data = JSON.parse(json);
+        } catch (e) {
+            root.applyNotes([]);
+            return;
+        }
+        if (!Array.isArray(data)) {
+            root.applyNotes([]);
+            return;
+        }
+        const now = Date.now();
+        const list = data.map((n, i) => {
+            const id = n.id !== undefined && n.id !== null ? String(n.id) : String(now + i);
+            const updated = Number(n.updated) || now;
+            return {
+                id,
+                title: n.title !== undefined ? String(n.title) : "",
+                body: n.body !== undefined ? String(n.body) : "",
+                created: Number(n.id) || updated,
+                updated,
+                extra: []
+            };
+        });
+        for (const note of list)
+            root.writeNote(note);
+        Quickshell.execDetached(["mv", "-n", root.legacyFile, `${root.legacyFile}.bak`]);
+        root.applyNotes(list);
+    }
+
+    // Re-reads the folder, unless there are unsaved edits that a reload would clobber.
+    function reload(): void {
+        if (loader.running || Object.keys(root.dirty).length > 0)
+            return;
+        loader.running = true;
+    }
+
     function newNote(): void {
+        const now = Date.now();
         const note = {
-            id: Date.now(),
+            id: String(now),
             title: Tr.tr("Untitled"),
             body: "",
-            updated: Date.now()
+            created: now,
+            updated: now,
+            extra: []
         };
         root.notes = [note, ...root.notes];
         root.selectedIndex = 0;
-        saveTimer.restart();
+        root.markDirty(note.id);
     }
 
     function deleteNote(index: int): void {
         if (index < 0 || index >= root.notes.length)
             return;
+        const id = root.notes[index].id;
         const arr = root.notes.slice();
         arr.splice(index, 1);
         root.notes = arr;
         root.selectedIndex = arr.length > 0 ? Math.min(index, arr.length - 1) : -1;
-        saveTimer.restart();
+        delete root.dirty[id];
+        Quickshell.execDetached(["rm", "-f", root.notePath(id)]);
     }
 
     function updateSelected(field: string, value: string): void {
@@ -72,38 +284,42 @@ Item {
             updated: Date.now()
         });
         root.notes = arr;
-        saveTimer.restart();
+        root.markDirty(arr[root.selectedIndex].id);
     }
 
-    FileView {
-        id: fileView
+    Process {
+        id: loader
 
-        path: `${Paths.state}/notes_tab.json`
-        watchChanges: false
-        printErrors: false
-
-        onLoaded: {
-            try {
-                const data = JSON.parse(fileView.text());
-                if (Array.isArray(data))
-                    root.notes = data;
-            } catch (e) {
-                root.notes = [];
-            }
+        command: ["sh", "-c", root.loadScript, "sh", root.notesDir, root.legacyFile]
+        stdout: StdioCollector {
+            onStreamFinished: root.parseDump(text)
         }
+    }
 
-        onLoadFailed: root.notes = []
+    Component {
+        id: writerComponent
+
+        FileView {
+            preload: false
+            blockWrites: true
+            printErrors: false
+        }
     }
 
     Timer {
         id: saveTimer
+
         interval: 400
-        onTriggered: {
-            fileView.setText(JSON.stringify(root.notes));
-        }
+        onTriggered: root.flush()
     }
 
-    Component.onCompleted: fileView.reload()
+    onVisibleChanged: {
+        if (visible)
+            root.reload();
+    }
+
+    Component.onCompleted: root.reload()
+    Component.onDestruction: root.flush()
 
     RowLayout {
         id: layout
@@ -111,82 +327,52 @@ Item {
         anchors.fill: parent
         spacing: Tokens.spacing.medium
 
+        // ── Note list ────────────────────────────────────────────────────────────
         StyledRect {
-            Layout.preferredWidth: 260
+            id: listPane
+
+            // Segmented list items take this radius on the group's outer corners so they nest
+            // inside the pane (inner = outer - padding).
+            readonly property real groupRadius: Math.max(Tokens.rounding.extraSmall, radius - Tokens.padding.large)
+
+            Layout.preferredWidth: 280
             Layout.fillHeight: true
 
-            radius: Tokens.rounding.large
-            color: Colours.tPalette.m3surfaceContainerLow
+            radius: Tokens.rounding.extraLarge
+            color: Colours.tPalette.m3surfaceContainer
 
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: Tokens.padding.large
-                spacing: Tokens.spacing.small
+                spacing: Tokens.spacing.medium
 
-                RowLayout {
+                ColumnLayout {
                     Layout.fillWidth: true
+                    Layout.leftMargin: Tokens.padding.small
+                    Layout.topMargin: Tokens.padding.small
+                    spacing: 0
 
                     StyledText {
-                        text: Tr.tr("Notes")
-                        font: Tokens.font.body.builders.large.size(20).weight(Font.DemiBold).build()
-                        color: Colours.palette.m3onSurface
                         Layout.fillWidth: true
-                        Layout.leftMargin: Tokens.padding.small
+                        text: Tr.tr("Notes")
+                        font: Tokens.font.headline.builders.medium.weight(Font.Bold).build()
+                        color: Colours.palette.m3onSurface
                     }
 
-                    StyledRect {
-                        id: newNoteBtn
-
-                        implicitWidth: 34
-                        implicitHeight: 34
-                        radius: newNoteArea.pressed ? Tokens.rounding.medium : Tokens.rounding.full
-                        color: newNoteArea.containsMouse ? Colours.tPalette.m3surfaceContainerHighest : Colours.tPalette.m3surfaceContainerHigh
-                        scale: newNoteArea.pressed ? 0.88 : 1
-
-                        Behavior on radius {
-                            Anim {
-                                type: Anim.EmphasizedSmall
-                            }
-                        }
-
-                        Behavior on scale {
-                            Anim {
-                                type: Anim.EmphasizedSmall
-                            }
-                        }
-
-                        Behavior on color {
-                            CAnim {}
-                        }
-
-                        MaterialIcon {
-                            anchors.centerIn: parent
-                            text: "add"
-                            color: Colours.palette.m3primary
-                            fontStyle: Tokens.font.icon.medium
-                        }
-
-                        CustomMouseArea {
-                            id: newNoteArea
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: root.newNote()
-                        }
+                    StyledText {
+                        Layout.fillWidth: true
+                        text: root.notes.length === 1 ? Tr.tr("1 note") : Tr.tr("%1 notes").arg(root.notes.length)
+                        font: Tokens.font.label.large
+                        color: Colours.palette.m3onSurfaceVariant
                     }
-                }
-
-                StyledRect {
-                    Layout.fillWidth: true
-                    implicitHeight: 1
-                    color: Colours.palette.m3outlineVariant
                 }
 
                 Flickable {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     contentWidth: width
-                    contentHeight: list.implicitHeight
+                    // Room under the last note so the FAB never sits on top of it.
+                    contentHeight: list.implicitHeight + fab.height + Tokens.padding.large
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
 
@@ -205,27 +391,53 @@ Item {
                                 required property int index
 
                                 readonly property bool selected: index === root.selectedIndex
+                                readonly property bool first: index === 0
+                                readonly property bool last: index === root.notes.length - 1
+                                readonly property bool active: itemArea.containsMouse || deleteArea.containsMouse
+
+                                // Expressive list shapes: extra small at rest, medium on hover,
+                                // large when pressed or selected.
+                                readonly property real shapeRadius: selected || itemArea.pressed ? Tokens.rounding.large : active ? Tokens.rounding.medium : Tokens.rounding.extraSmall
+                                readonly property real outerRadius: selected ? shapeRadius : Math.max(shapeRadius, listPane.groupRadius)
 
                                 Layout.fillWidth: true
-                                implicitHeight: itemCol.implicitHeight + Tokens.padding.medium
+                                implicitHeight: itemCol.implicitHeight + Tokens.padding.medium * 2
 
-                                radius: selected ? Tokens.rounding.medium : Tokens.rounding.small
-                                color: selected ? Colours.palette.m3secondaryContainer : (itemArea.containsMouse ? Colours.tPalette.m3surfaceContainerHigh : "transparent")
+                                topLeftRadius: first ? outerRadius : shapeRadius
+                                topRightRadius: first ? outerRadius : shapeRadius
+                                bottomLeftRadius: last ? outerRadius : shapeRadius
+                                bottomRightRadius: last ? outerRadius : shapeRadius
+
+                                color: selected ? Colours.palette.m3secondaryContainer : active ? Colours.tPalette.m3surfaceContainerHighest : Colours.tPalette.m3surfaceContainerHigh
                                 scale: itemArea.pressed ? 0.97 : 1
 
-                                Behavior on color {
-                                    CAnim {}
+                                Behavior on topLeftRadius {
+                                    Anim {
+                                        type: Anim.FastSpatial
+                                    }
                                 }
 
-                                Behavior on radius {
+                                Behavior on topRightRadius {
                                     Anim {
-                                        type: Anim.EmphasizedSmall
+                                        type: Anim.FastSpatial
+                                    }
+                                }
+
+                                Behavior on bottomLeftRadius {
+                                    Anim {
+                                        type: Anim.FastSpatial
+                                    }
+                                }
+
+                                Behavior on bottomRightRadius {
+                                    Anim {
+                                        type: Anim.FastSpatial
                                     }
                                 }
 
                                 Behavior on scale {
                                     Anim {
-                                        type: Anim.EmphasizedSmall
+                                        type: Anim.FastSpatial
                                     }
                                 }
 
@@ -234,52 +446,81 @@ Item {
                                     anchors.left: parent.left
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
-                                    anchors.margins: Tokens.padding.small
-                                    spacing: 2
+                                    anchors.leftMargin: Tokens.padding.large
+                                    anchors.rightMargin: Tokens.padding.medium
+                                    spacing: Tokens.spacing.extraSmall
 
                                     RowLayout {
                                         Layout.fillWidth: true
+                                        spacing: Tokens.spacing.small
 
                                         StyledText {
                                             Layout.fillWidth: true
                                             elide: Text.ElideRight
                                             text: noteItem.modelData.title || Tr.tr("Untitled")
-                                            font: Tokens.font.body.builders.medium.weight(Font.DemiBold).build()
+                                            // Emphasized type marks the selected note.
+                                            font: Tokens.font.body.builders.large.weight(noteItem.selected ? Font.Bold : Font.Medium).build()
                                             color: noteItem.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
                                         }
 
-                                        MaterialIcon {
-                                            id: deleteIcon
+                                        // The date and the delete button share a slot: the date at
+                                        // rest, delete on hover or when selected.
+                                        Item {
+                                            implicitWidth: Math.max(stamp.implicitWidth, deleteIcon.implicitWidth)
+                                            implicitHeight: Math.max(stamp.implicitHeight, deleteIcon.implicitHeight)
 
-                                            opacity: deleteArea.containsMouse || noteItem.selected ? 1 : 0
-                                            scale: opacity === 1 ? 1 : 0.6
-                                            text: "close"
-                                            fontStyle: Tokens.font.icon.medium
-                                            color: deleteArea.containsMouse ? Colours.palette.m3error : Colours.palette.m3onSecondaryContainer
+                                            StyledText {
+                                                id: stamp
 
-                                            Behavior on opacity {
-                                                Anim {
-                                                    type: Anim.FastEffects
+                                                anchors.right: parent.right
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: root.stamp(noteItem.modelData.updated)
+                                                font: Tokens.font.label.medium
+                                                color: Colours.palette.m3onSurfaceVariant
+                                                opacity: noteItem.active || noteItem.selected ? 0 : 1
+
+                                                Behavior on opacity {
+                                                    Anim {
+                                                        type: Anim.FastEffects
+                                                    }
                                                 }
                                             }
 
-                                            Behavior on scale {
-                                                Anim {
-                                                    type: Anim.EmphasizedSmall
+                                            MaterialIcon {
+                                                id: deleteIcon
+
+                                                anchors.right: parent.right
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                opacity: noteItem.active || noteItem.selected ? 1 : 0
+                                                scale: opacity === 1 ? 1 : 0.6
+                                                text: "close"
+                                                fontStyle: Tokens.font.icon.medium
+                                                color: deleteArea.containsMouse ? Colours.palette.m3error : noteItem.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
+
+                                                Behavior on opacity {
+                                                    Anim {
+                                                        type: Anim.FastEffects
+                                                    }
                                                 }
-                                            }
 
-                                            Behavior on color {
-                                                CAnim {}
-                                            }
+                                                Behavior on scale {
+                                                    Anim {
+                                                        type: Anim.FastSpatial
+                                                    }
+                                                }
 
-                                            CustomMouseArea {
-                                                id: deleteArea
-                                                anchors.fill: parent
-                                                anchors.margins: -6
-                                                hoverEnabled: true
-                                                cursorShape: Qt.PointingHandCursor
-                                                onClicked: root.deleteNote(noteItem.index)
+                                                Behavior on color {
+                                                    CAnim {}
+                                                }
+
+                                                CustomMouseArea {
+                                                    id: deleteArea
+                                                    anchors.fill: parent
+                                                    anchors.margins: -Tokens.padding.small
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: root.deleteNote(noteItem.index)
+                                                }
                                             }
                                         }
                                     }
@@ -287,10 +528,10 @@ Item {
                                     StyledText {
                                         Layout.fillWidth: true
                                         elide: Text.ElideRight
-                                        maximumLineCount: 1
-                                        text: noteItem.modelData.body || Tr.tr("No additional text")
+                                        wrapMode: Text.WordWrap
+                                        maximumLineCount: 2
+                                        text: root.snippet(noteItem.modelData.body) || Tr.tr("No additional text")
                                         font: Tokens.font.body.small
-                                        opacity: 0.7
                                         color: noteItem.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
                                     }
                                 }
@@ -308,7 +549,7 @@ Item {
 
                         ColumnLayout {
                             Layout.fillWidth: true
-                            Layout.topMargin: Tokens.spacing.large
+                            Layout.topMargin: Tokens.spacing.extraLarge
                             visible: root.notes.length === 0
                             spacing: Tokens.spacing.small
 
@@ -317,7 +558,6 @@ Item {
                                 text: "note_add"
                                 fontStyle: Tokens.font.icon.extraLarge
                                 color: Colours.palette.m3onSurfaceVariant
-                                opacity: 0.4
                             }
 
                             StyledText {
@@ -325,21 +565,95 @@ Item {
                                 horizontalAlignment: Text.AlignHCenter
                                 wrapMode: Text.WordWrap
                                 text: Tr.tr("No notes yet. Tap + to add one.")
-                                font: Tokens.font.body.small
-                                opacity: 0.6
+                                font: Tokens.font.body.medium
                                 color: Colours.palette.m3onSurfaceVariant
                             }
                         }
                     }
                 }
             }
+
+            // Primary FAB: 56dp, large corners, elevation 3 (4 on hover). Squares up when
+            // pressed and the + turns a quarter on each new note.
+            StyledRect {
+                id: fab
+
+                property bool shown: false
+                property real spin: 0
+
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.margins: Tokens.padding.large
+
+                implicitWidth: 56
+                implicitHeight: 56
+                radius: fabArea.pressed ? Tokens.rounding.medium : Tokens.rounding.large
+                color: Colours.palette.m3primary
+                scale: !shown ? 0 : fabArea.pressed ? 0.92 : 1
+
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Button
+                Accessible.name: Tr.tr("New note")
+                Keys.onReturnPressed: fabArea.activate()
+                Keys.onSpacePressed: fabArea.activate()
+
+                Component.onCompleted: shown = true
+
+                Behavior on radius {
+                    Anim {
+                        type: Anim.FastSpatial
+                    }
+                }
+
+                Behavior on scale {
+                    Anim {
+                        type: Anim.DefaultSpatial
+                    }
+                }
+
+                Elevation {
+                    anchors.fill: parent
+                    radius: fab.radius
+                    z: -1
+                    level: fabArea.containsMouse ? 4 : 3
+                }
+
+                StateLayer {
+                    id: fabArea
+
+                    function activate(): void {
+                        fab.spin += 90;
+                        root.newNote();
+                    }
+
+                    color: Colours.palette.m3onPrimary
+                    stateOpacity: fab.activeFocus ? 0.1 : containsMouse ? 0.08 : 0
+                    onClicked: activate()
+                }
+
+                MaterialIcon {
+                    anchors.centerIn: parent
+                    text: "add"
+                    fill: 1
+                    rotation: fab.spin
+                    color: Colours.palette.m3onPrimary
+                    fontStyle: Tokens.font.icon.builders.large.weight(Font.DemiBold).build()
+
+                    Behavior on rotation {
+                        Anim {
+                            type: Anim.DefaultSpatial
+                        }
+                    }
+                }
+            }
         }
 
+        // ── Editor ───────────────────────────────────────────────────────────────
         StyledRect {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
-            radius: Tokens.rounding.large
+            radius: Tokens.rounding.extraLarge
             color: Colours.tPalette.m3surfaceContainerLowest
 
             ColumnLayout {
@@ -350,7 +664,7 @@ Item {
                 }
 
                 anchors.fill: parent
-                anchors.margins: Tokens.padding.large
+                anchors.margins: Tokens.padding.extraLarge
                 spacing: Tokens.spacing.medium
                 visible: root.selectedNote !== null
 
@@ -372,7 +686,7 @@ Item {
                         Anim {
                             target: editorShift
                             property: "y"
-                            to: 6
+                            to: Tokens.padding.medium
                             type: Anim.FastSpatial
                         }
                     }
@@ -381,149 +695,165 @@ Item {
                             target: editorCol
                             property: "opacity"
                             to: 1
-                            type: Anim.EmphasizedSmall
+                            type: Anim.DefaultEffects
                         }
                         Anim {
                             target: editorShift
                             property: "y"
                             to: 0
-                            type: Anim.EmphasizedSmall
+                            type: Anim.DefaultSpatial
                         }
                     }
                 }
 
-                StyledTextField {
-                    id: titleField
-
-                    Layout.fillWidth: true
-                    type: StyledTextField.Filled
-                    radius: Tokens.rounding.medium
-                    text: root.selectedNote ? root.selectedNote.title : ""
-                    // The floating "Title" label only shows while the field is empty.
-                    placeholderText: text.length === 0 ? Tr.tr("Title") : ""
-                    font: Tokens.font.body.builders.large.size(22).weight(Font.DemiBold).build()
-                    horizontalPadding: Tokens.padding.medium
-                    verticalPadding: text.length === 0 ? Tokens.padding.large : Tokens.padding.medium
-                    onTextEdited: root.updateSelected("title", text)
-
-                    Keys.onReturnPressed: bodyField.forceActiveFocus()
-                }
-
+                // Overline: when it was edited, and the Edit / Preview button group.
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: Tokens.spacing.small
 
-                    StyledRect {
-                        implicitWidth: toolRow.implicitWidth + Tokens.padding.small * 2
-                        implicitHeight: 36
-                        radius: Tokens.rounding.full
-                        color: Colours.tPalette.m3surfaceContainerHigh
-                        enabled: !root.previewMode
-                        opacity: enabled ? 1 : 0.38
-
-                        Behavior on opacity {
-                            Anim {
-                                type: Anim.FastEffects
-                            }
-                        }
-
-                        Row {
-                            id: toolRow
-
-                            anchors.centerIn: parent
-                            spacing: 2
-
-                            FormatButton {
-                                icon: "format_bold"
-                                onClicked: bodyField.mdFormat("bold")
-                            }
-
-                            FormatButton {
-                                icon: "format_italic"
-                                onClicked: bodyField.mdFormat("italic")
-                            }
-
-                            FormatButton {
-                                icon: "format_strikethrough"
-                                onClicked: bodyField.mdFormat("strike")
-                            }
-
-                            FormatButton {
-                                icon: "code"
-                                onClicked: bodyField.mdFormat("code")
-                            }
-
-                            FormatButton {
-                                icon: "title"
-                                onClicked: bodyField.mdHeading()
-                            }
-
-                            FormatButton {
-                                icon: "format_list_bulleted"
-                                onClicked: bodyField.mdLines("bullet")
-                            }
-
-                            FormatButton {
-                                icon: "format_list_numbered"
-                                onClicked: bodyField.mdLines("numbered")
-                            }
-
-                            FormatButton {
-                                icon: "checklist"
-                                onClicked: bodyField.mdLines("task")
-                            }
-
-                            FormatButton {
-                                icon: "format_quote"
-                                onClicked: bodyField.mdLines("quote")
-                            }
-
-                            FormatButton {
-                                icon: "link"
-                                onClicked: bodyField.mdLink()
-                            }
-                        }
-                    }
-
-                    Item {
+                    StyledText {
                         Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        text: root.selectedNote ? Tr.tr("Edited %1").arg(root.stamp(root.selectedNote.updated)) : ""
+                        font: Tokens.font.label.builders.large.weight(Font.Bold).capitalisation(Font.AllUppercase).letterSpacing(1).build()
+                        color: Colours.palette.m3tertiary
                     }
 
-                    StyledRect {
-                        id: modeToggle
+                    Row {
+                        spacing: Tokens.spacing.extraSmall
 
-                        implicitWidth: modeLabel.implicitWidth + Tokens.padding.medium * 2
-                        implicitHeight: modeLabel.implicitHeight + Tokens.padding.small * 2
-                        radius: Tokens.rounding.full
-                        color: modeArea.containsMouse ? Colours.palette.m3secondaryContainer : Colours.tPalette.m3surfaceContainerHigh
-                        scale: modeArea.pressed ? 0.92 : 1
-
-                        Behavior on color {
-                            CAnim {}
+                        ModeButton {
+                            first: true
+                            icon: "edit"
+                            label: Tr.tr("Edit")
+                            checked: !root.previewMode
+                            onClicked: root.previewMode = false
                         }
 
-                        Behavior on scale {
-                            Anim {
-                                type: Anim.EmphasizedSmall
-                            }
+                        ModeButton {
+                            last: true
+                            icon: "visibility"
+                            label: Tr.tr("Preview")
+                            checked: root.previewMode
+                            onClicked: root.previewMode = true
                         }
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Tokens.spacing.small
+
+                    TextInput {
+                        id: titleField
+
+                        Layout.fillWidth: true
+                        clip: true
+                        text: root.selectedNote ? root.selectedNote.title : ""
+                        font: Tokens.font.headline.builders.large.weight(Font.Bold).build()
+                        color: Colours.palette.m3onSurface
+                        selectByMouse: true
+                        selectionColor: Qt.alpha(Colours.palette.m3primary, 0.4)
+                        selectedTextColor: color
+                        renderType: TextInput.NativeRendering
+                        onTextEdited: root.updateSelected("title", text)
+
+                        Keys.onReturnPressed: bodyField.forceActiveFocus()
 
                         StyledText {
-                            id: modeLabel
-
-                            anchors.centerIn: parent
-                            text: Tr.tr(root.previewMode ? "Edit" : "Preview")
-                            font: Tokens.font.body.small
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: titleField.text.length === 0
+                            text: Tr.tr("Title")
+                            font: titleField.font
                             color: Colours.palette.m3onSurfaceVariant
                         }
+                    }
 
-                        CustomMouseArea {
-                            id: modeArea
+                    // Editorial rule under the title. Grows to full width while the title has
+                    // focus, so it doubles as the focus indicator.
+                    StyledRect {
+                        implicitHeight: Tokens.padding.extraSmall
+                        implicitWidth: titleField.activeFocus ? parent.width : Tokens.spacing.extraLarge * 2
+                        radius: Tokens.rounding.full
+                        color: titleField.activeFocus ? Colours.palette.m3primary : Colours.palette.m3outlineVariant
 
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: root.previewMode = !root.previewMode
+                        Behavior on implicitWidth {
+                            Anim {
+                                type: Anim.DefaultSpatial
+                            }
+                        }
+                    }
+                }
+
+                StyledRect {
+                    Layout.topMargin: Tokens.spacing.small
+                    implicitWidth: toolRow.implicitWidth + Tokens.padding.small * 2
+                    implicitHeight: toolRow.implicitHeight + Tokens.padding.extraSmall * 2
+                    radius: Tokens.rounding.full
+                    color: Colours.tPalette.m3surfaceContainer
+                    enabled: !root.previewMode
+                    opacity: enabled ? 1 : 0.38
+
+                    Behavior on opacity {
+                        Anim {
+                            type: Anim.FastEffects
+                        }
+                    }
+
+                    Row {
+                        id: toolRow
+
+                        anchors.centerIn: parent
+                        spacing: 0
+
+                        FormatButton {
+                            icon: "format_bold"
+                            onClicked: bodyField.mdFormat("bold")
+                        }
+
+                        FormatButton {
+                            icon: "format_italic"
+                            onClicked: bodyField.mdFormat("italic")
+                        }
+
+                        FormatButton {
+                            icon: "format_strikethrough"
+                            onClicked: bodyField.mdFormat("strike")
+                        }
+
+                        FormatButton {
+                            icon: "code"
+                            onClicked: bodyField.mdFormat("code")
+                        }
+
+                        FormatButton {
+                            icon: "title"
+                            onClicked: bodyField.mdHeading()
+                        }
+
+                        FormatButton {
+                            icon: "format_list_bulleted"
+                            onClicked: bodyField.mdLines("bullet")
+                        }
+
+                        FormatButton {
+                            icon: "format_list_numbered"
+                            onClicked: bodyField.mdLines("numbered")
+                        }
+
+                        FormatButton {
+                            icon: "checklist"
+                            onClicked: bodyField.mdLines("task")
+                        }
+
+                        FormatButton {
+                            icon: "format_quote"
+                            onClicked: bodyField.mdLines("quote")
+                        }
+
+                        FormatButton {
+                            icon: "link"
+                            onClicked: bodyField.mdLink()
                         }
                     }
                 }
@@ -549,7 +879,7 @@ Item {
                         accentColour: Colours.palette.m3primary
                         codeColour: Colours.palette.m3surfaceContainerHigh
                         wrapMode: TextEdit.Wrap
-                        font: Tokens.font.body.medium
+                        font: Tokens.font.body.large
                         color: Colours.palette.m3onSurface
                         selectByMouse: true
                         selectionColor: Qt.alpha(Colours.palette.m3primary, 0.4)
@@ -572,7 +902,6 @@ Item {
                             visible: bodyField.length === 0
                             text: Tr.tr("Start writing...")
                             font: bodyField.font
-                            opacity: 0.5
                             color: Colours.palette.m3onSurfaceVariant
                         }
                     }
@@ -585,27 +914,20 @@ Item {
                         text: root.selectedNote ? root.previewMarkdown(root.selectedNote.body) : ""
                         textFormat: Text.MarkdownText
                         wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                        font: Tokens.font.body.medium
+                        font: Tokens.font.body.large
                         color: Colours.palette.m3onSurface
                     }
                 }
 
-                StyledRect {
+                StyledText {
                     Layout.alignment: Qt.AlignRight
                     visible: root.selectedNote !== null
-                    radius: Tokens.rounding.full
-                    color: Colours.tPalette.m3surfaceContainerHigh
-                    implicitWidth: editedLabel.implicitWidth + Tokens.padding.medium * 2
-                    implicitHeight: editedLabel.implicitHeight + Tokens.padding.small * 2
-
-                    StyledText {
-                        id: editedLabel
-                        anchors.centerIn: parent
-                        text: root.selectedNote ? Tr.tr("Edited %1").arg(new Date(root.selectedNote.updated).toLocaleTimeString(Qt.locale(), "hh:mm")) : ""
-                        font: Tokens.font.body.small
-                        opacity: 0.7
-                        color: Colours.palette.m3onSurfaceVariant
+                    text: {
+                        const n = root.selectedNote ? root.wordCount(root.selectedNote.body) : 0;
+                        return n === 1 ? Tr.tr("1 word") : Tr.tr("%1 words").arg(n);
                     }
+                    font: Tokens.font.label.medium
+                    color: Colours.palette.m3onSurfaceVariant
                 }
             }
 
@@ -614,44 +936,79 @@ Item {
                 spacing: Tokens.spacing.large
                 visible: root.selectedNote === null
 
+                // Decorative shape that slowly morphs between a circle and a turned
+                // rounded square.
                 StyledRect {
+                    id: emptyShape
+
                     Layout.alignment: Qt.AlignHCenter
-                    implicitWidth: 96
-                    implicitHeight: 96
-                    radius: Tokens.rounding.full
-                    color: Colours.tPalette.m3surfaceContainer
+                    implicitWidth: 112
+                    implicitHeight: 112
+                    radius: width / 2
+                    color: Colours.palette.m3secondaryContainer
 
-                    MaterialIcon {
-                        id: emptyIcon
+                    SequentialAnimation {
+                        loops: Animation.Infinite
+                        running: root.selectedNote === null && root.visible
 
-                        anchors.centerIn: parent
-                        text: "sticky_note_2"
-                        fontStyle: Tokens.font.icon.builders.extraLarge.scale(1.5).build()
-                        color: Colours.palette.m3onSurfaceVariant
-                        opacity: 0.6
-
-                        SequentialAnimation on scale {
-                            loops: Animation.Infinite
-                            running: root.selectedNote === null
-                            NumberAnimation {
-                                to: 1.06
-                                duration: Tokens.anim.durations.expressiveSlowEffects
-                                easing: Tokens.anim.expressiveSlowEffects
+                        ParallelAnimation {
+                            Anim {
+                                target: emptyShape
+                                property: "radius"
+                                to: Tokens.rounding.extraLarge
+                                type: Anim.SlowSpatial
                             }
-                            NumberAnimation {
-                                to: 1
-                                duration: Tokens.anim.durations.expressiveSlowEffects
-                                easing: Tokens.anim.expressiveSlowEffects
+                            Anim {
+                                target: emptyShape
+                                property: "rotation"
+                                to: 45
+                                type: Anim.SlowSpatial
                             }
                         }
+                        PauseAnimation {
+                            duration: Tokens.anim.durations.expressiveSlowEffects
+                        }
+                        ParallelAnimation {
+                            Anim {
+                                target: emptyShape
+                                property: "radius"
+                                to: emptyShape.width / 2
+                                type: Anim.SlowSpatial
+                            }
+                            Anim {
+                                target: emptyShape
+                                property: "rotation"
+                                to: 0
+                                type: Anim.SlowSpatial
+                            }
+                        }
+                        PauseAnimation {
+                            duration: Tokens.anim.durations.expressiveSlowEffects
+                        }
+                    }
+
+                    MaterialIcon {
+                        anchors.centerIn: parent
+                        // Counter-rotate so the glyph stays upright while the shape turns.
+                        rotation: -emptyShape.rotation
+                        text: "sticky_note_2"
+                        fill: 1
+                        fontStyle: Tokens.font.icon.builders.extraLarge.scale(1.5).build()
+                        color: Colours.palette.m3onSecondaryContainer
                     }
                 }
 
                 StyledText {
                     Layout.alignment: Qt.AlignHCenter
                     text: Tr.tr("Select a note or create one")
+                    font: Tokens.font.title.builders.medium.weight(Font.DemiBold).build()
+                    color: Colours.palette.m3onSurface
+                }
+
+                StyledText {
+                    Layout.alignment: Qt.AlignHCenter
+                    text: Tr.tr("Your notes are saved as markdown files")
                     font: Tokens.font.body.medium
-                    opacity: 0.6
                     color: Colours.palette.m3onSurfaceVariant
                 }
             }
@@ -665,20 +1022,109 @@ Item {
 
         signal clicked
 
-        implicitWidth: 32
-        implicitHeight: 32
+        implicitWidth: 36
+        implicitHeight: 36
 
         StateLayer {
-            radius: Tokens.rounding.full
+            id: fbLayer
+
+            // Squares up a little while pressed.
+            radius: pressed ? Tokens.rounding.small : fb.height / 2
             color: Colours.palette.m3onSurface
             onClicked: fb.clicked()
+
+            Behavior on radius {
+                Anim {
+                    type: Anim.FastSpatial
+                }
+            }
         }
 
         MaterialIcon {
             anchors.centerIn: parent
             text: fb.icon
-            color: Colours.palette.m3onSurfaceVariant
+            color: fbLayer.containsMouse ? Colours.palette.m3onSurface : Colours.palette.m3onSurfaceVariant
             fontStyle: Tokens.font.icon.medium
+        }
+    }
+
+    // One half of the connected Edit / Preview button group. The checked half fills with
+    // secondary container and morphs fully round; the unchecked half keeps tight inner corners.
+    component ModeButton: StyledRect {
+        id: mb
+
+        required property string icon
+        required property string label
+        property bool checked
+        property bool first
+        property bool last
+
+        signal clicked
+
+        readonly property real round: height / 2
+        readonly property real inner: mbArea.pressed ? Tokens.rounding.extraSmall : Tokens.rounding.small
+
+        implicitWidth: mbRow.implicitWidth + Tokens.padding.medium * 2
+        implicitHeight: mbRow.implicitHeight + Tokens.padding.small * 2
+
+        topLeftRadius: checked || first ? round : inner
+        bottomLeftRadius: checked || first ? round : inner
+        topRightRadius: checked || last ? round : inner
+        bottomRightRadius: checked || last ? round : inner
+
+        color: checked ? Colours.palette.m3secondaryContainer : Colours.tPalette.m3surfaceContainer
+
+        Behavior on topLeftRadius {
+            Anim {
+                type: Anim.FastSpatial
+            }
+        }
+
+        Behavior on bottomLeftRadius {
+            Anim {
+                type: Anim.FastSpatial
+            }
+        }
+
+        Behavior on topRightRadius {
+            Anim {
+                type: Anim.FastSpatial
+            }
+        }
+
+        Behavior on bottomRightRadius {
+            Anim {
+                type: Anim.FastSpatial
+            }
+        }
+
+        StateLayer {
+            id: mbArea
+
+            color: mb.checked ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+            onClicked: mb.clicked()
+        }
+
+        Row {
+            id: mbRow
+
+            anchors.centerIn: parent
+            spacing: Tokens.spacing.extraSmall
+
+            MaterialIcon {
+                anchors.verticalCenter: parent.verticalCenter
+                text: mb.icon
+                fill: mb.checked ? 1 : 0
+                fontStyle: Tokens.font.icon.small
+                color: mb.checked ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
+            }
+
+            StyledText {
+                anchors.verticalCenter: parent.verticalCenter
+                text: mb.label
+                font: Tokens.font.label.builders.large.weight(mb.checked ? Font.Bold : Font.Medium).build()
+                color: mb.checked ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
+            }
         }
     }
 
