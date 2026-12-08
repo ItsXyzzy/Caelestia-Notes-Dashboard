@@ -8,6 +8,8 @@
 - [x] Search: filters titles and bodies, Ctrl+F to focus, Esc to clear, Enter opens the top match
 - [x] Inline markdown only: Edit/Preview toggle removed, the live editor is the only view
 - [x] Undo on delete: snackbar for 5s, file is only removed after that
+- [x] Obsidian-style live preview: markers hidden except on the cursor's line; bullets, checkboxes, quote bars and rules drawn in
+- [x] Clickable checkboxes
 
 ## Next
 - [ ] Quick capture: IPC call (`qs ipc call notes new`) bound to a Hyprland key that opens the dashboard on a new note.
@@ -16,7 +18,6 @@
 - [ ] Reminders with notifications. Same problem, the timer can't live in the tab. Needs an always-running
       service, missed-reminder catch-up on startup, and a date/time picker. Check what the notes/todos
       contributor is building first so this doesn't duplicate it.
-- [ ] Clickable `- [ ]` checkboxes in the editor
 - [ ] Pin notes to the top
 - [ ] Note colours from M3 tonal palettes (follow the wallpaper scheme)
 - [ ] Highlight search matches in the list and editor

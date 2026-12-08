@@ -1236,6 +1236,14 @@ Item {
         property var undoStack: []
         property var redoStack: []
 
+        // Decorations drawn over hidden markers (bullets, checkboxes, quote bars, rules),
+        // and which lines were shown raw in the last render.
+        property var marks: []
+        property int shownA: -1
+        property int shownB: -1
+        // Hanging indent for bullet and checkbox lines; the bullet dot sits in it.
+        property real listIndent: 20
+
         signal edited(string text)
 
         // <pure>
@@ -1498,7 +1506,7 @@ Item {
 
         // Turns a line and its flags into rich text runs.
         function runs(line, f, level, col) {
-            const BOLD = 1, ITALIC = 2, STRIKE = 4, CODE = 8, DIM = 16, ACCENT = 32, HEAD = 64;
+            const BOLD = 1, ITALIC = 2, STRIKE = 4, CODE = 8, DIM = 16, ACCENT = 32, HEAD = 64, HIDE = 128, GHOST = 256, MUTED = 512;
             const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
             const size = level === 1 ? "x-large" : level === 2 ? "large" : "";
             let out = "";
@@ -1508,21 +1516,33 @@ Item {
                 while (j < line.length && f[j] === f[i])
                     j++;
                 const fl = f[i];
-                const css = [];
-                if (fl & CODE)
-                    css.push("font-family:monospace", "background-color:" + col.codeBg);
-                if (fl & ACCENT)
-                    css.push("color:" + col.accent, "font-weight:600");
-                if (fl & DIM)
-                    css.push("color:" + col.dim);
-                if (fl & (BOLD | HEAD))
-                    css.push("font-weight:700");
-                if (fl & ITALIC)
-                    css.push("font-style:italic");
-                if (fl & STRIKE)
-                    css.push("text-decoration: line-through");
-                if ((fl & HEAD) && size)
-                    css.push("font-size:" + size);
+                let css = [];
+                if (fl & HIDE) {
+                    // Still in the document so positions line up, just not visible.
+                    css = ["font-size:1px", "color:transparent"];
+                } else {
+                    let colour = "";
+                    if (fl & CODE)
+                        css.push("font-family:monospace", "background-color:" + col.codeBg);
+                    if (fl & ACCENT) {
+                        colour = col.accent;
+                        css.push("font-weight:600");
+                    }
+                    if (fl & (DIM | MUTED))
+                        colour = col.dim;
+                    if (fl & GHOST)
+                        colour = "transparent";
+                    if (colour)
+                        css.push("color:" + colour);
+                    if (fl & (BOLD | HEAD))
+                        css.push("font-weight:700");
+                    if (fl & ITALIC)
+                        css.push("font-style:italic");
+                    if (fl & STRIKE)
+                        css.push("text-decoration: line-through");
+                    if ((fl & HEAD) && size)
+                        css.push("font-size:" + size);
+                }
                 const text = esc(line.slice(i, j));
                 out += css.length ? '<span style="' + css.join("; ") + '">' + text + "</span>" : text;
                 i = j;
@@ -1530,30 +1550,135 @@ Item {
             return out;
         }
 
+        // Live preview for lines the cursor isn't on: markers are hidden, and bullets,
+        // checkboxes, quotes and rules get drawn over their (invisible) source characters.
+        // Returns those decorations as offsets into the line.
+        function decorate(line, f) {
+            const STRIKE = 4, DIM = 16, HIDE = 128, GHOST = 256, MUTED = 512;
+            const marks = [];
+
+            if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+                f.fill(GHOST);
+                marks.push({
+                    kind: "rule",
+                    at: 0
+                });
+                return marks;
+            }
+
+            // Dimmed characters are the syntax markers. Leave the line alone if that's all it is.
+            const g = f.map(v => (v & DIM) ? HIDE : v);
+            if (g.every(v => v === HIDE))
+                return marks;
+            for (let i = 0; i < f.length; i++)
+                f[i] = g[i];
+
+            let start = 0;
+            let m;
+            if ((m = /^(\s*)(>+\s?)/.exec(line))) {
+                // Keep the quote marker's width so the bar has room.
+                for (let i = m[1].length; i < m[0].length; i++)
+                    f[i] = GHOST;
+                marks.push({
+                    kind: "quote",
+                    at: m[1].length,
+                    end: line.length
+                });
+                start = m[0].length;
+            }
+
+            const l = /^(\s*)([-*+])(\s+)(\[([ xX])\]\s+)?/.exec(line.slice(start));
+            if (l) {
+                const a = start + l[1].length;
+                if (l[4]) {
+                    const c = a + l[2].length + l[3].length;
+                    for (let i = a; i < c; i++)
+                        f[i] = HIDE;
+                    for (let i = c; i < c + 3; i++)
+                        f[i] = GHOST;
+                    const done = l[5] !== " ";
+                    if (done) {
+                        for (let i = start + l[0].length; i < line.length; i++)
+                            if (f[i] !== HIDE)
+                                f[i] |= STRIKE | MUTED;
+                    }
+                    marks.push({
+                        kind: done ? "done" : "todo",
+                        at: c
+                    });
+                } else {
+                    // Hide "- " entirely; the dot is drawn in the paragraph's indent,
+                    // lined up with the first word.
+                    const c = a + l[2].length + l[3].length;
+                    if (c < line.length) {
+                        for (let i = a; i < c; i++)
+                            f[i] = HIDE;
+                        marks.push({
+                            kind: "bullet",
+                            at: c
+                        });
+                    }
+                }
+            }
+            return marks;
+        }
+
+        // Which line a position falls on.
+        function lineAt(src, pos) {
+            let n = 0;
+            for (let i = 0; i < pos && i < src.length; i++)
+                if (src[i] === "\n")
+                    n++;
+            return n;
+        }
+
         // The whole note as rich text. Every source character stays exactly one character,
-        // so positions in the editor are positions in the markdown.
-        function htmlFor(src, col) {
+        // so positions in the editor are positions in the markdown. Lines activeA..activeB
+        // are shown raw; the rest get the live preview treatment.
+        function htmlFor(src, col, activeA, activeB) {
             const margins = "margin-top:0px; margin-bottom:0px; margin-left:0px; margin-right:0px; -qt-block-indent:0; text-indent:0px;";
             let out = '<html><head><meta name="qrichtext" content="1" /><style type="text/css">p, li { white-space: pre-wrap; }</style></head><body>';
+            const marks = [];
             let fence = false;
+            let off = 0;
+            let idx = 0;
             for (const line of src.split("\n")) {
                 if (line === "") {
                     out += '<p style="-qt-paragraph-type:empty; ' + margins + '"><br /></p>';
-                    continue;
-                }
-                let st;
-                if (/^\s*```/.test(line)) {
-                    st = {
-                        f: new Array(line.length).fill(16),
-                        level: 0
-                    };
-                    fence = !fence;
                 } else {
-                    st = styleLine(line, fence);
+                    let st;
+                    const fenceLine = /^\s*```/.test(line);
+                    if (fenceLine) {
+                        st = {
+                            f: new Array(line.length).fill(16),
+                            level: 0
+                        };
+                    } else {
+                        st = styleLine(line, fence);
+                        if (!fence && (idx < activeA || idx > activeB)) {
+                            for (const mk of decorate(line, st.f))
+                                marks.push({
+                                    kind: mk.kind,
+                                    pos: off + mk.at,
+                                    end: off + (mk.end !== undefined ? mk.end : mk.at)
+                                });
+                        }
+                    }
+                    if (fenceLine)
+                        fence = !fence;
+                    // Bullet and checkbox lines get a hanging indent, raw or not, so wrapped
+                    // lines line up and the text barely moves when the cursor lands on it.
+                    const listy = !fence && !fenceLine && /^\s*(>+\s?)?\s*[-*+]\s+/.test(line);
+                    const pm = listy ? margins.replace("margin-left:0px", "margin-left:" + col.indent + "px") : margins;
+                    out += '<p style="' + pm + '">' + runs(line, st.f, st.level, col) + "</p>";
                 }
-                out += '<p style="' + margins + '">' + runs(line, st.f, st.level, col) + "</p>";
+                off += line.length + 1;
+                idx++;
             }
-            return out + "</body></html>";
+            return {
+                html: out + "</body></html>",
+                marks: marks
+            };
         }
         // </pure>
 
@@ -1573,12 +1698,20 @@ Item {
         // Shows src, styled, with the selection from..to.
         function render(src, from, to) {
             busy = true;
+            // The cursor's lines (none if the editor isn't focused) are shown raw.
+            const la = activeFocus ? lineAt(src, Math.min(from, to)) : -1;
+            const lb = activeFocus ? lineAt(src, Math.max(from, to)) : -1;
+            shownA = la;
+            shownB = lb;
+            marks = [];
             if (live) {
-                text = htmlFor(src, {
+                const out = htmlFor(src, {
                     dim: hex(dimColour),
                     accent: hex(accentColour),
-                    codeBg: hex(codeColour)
-                });
+                    codeBg: hex(codeColour),
+                    indent: listIndent
+                }, la, lb);
+                text = out.html;
                 const back = plain();
                 if (back !== src) {
                     let at = 0;
@@ -1586,6 +1719,8 @@ Item {
                         at++;
                     console.warn(`NotesTab: styled editing switched off, rich text changed the note (first difference at ${at}, lengths ${src.length} vs ${back.length})`);
                     live = false;
+                } else {
+                    marks = out.marks;
                 }
             }
             if (!live)
@@ -1647,7 +1782,7 @@ Item {
         }
 
         // Applies a toolbar change as one undo step.
-        function commit(r) {
+        function commit(r, keepFocus) {
             undoStack.push({
                 src: current,
                 pos: lastPos
@@ -1660,7 +1795,8 @@ Item {
             edited(r.src);
             render(r.src, r.s, r.e);
             lastPos = r.e;
-            forceActiveFocus();
+            if (!keepFocus)
+                forceActiveFocus();
         }
 
         function restore(snap) {
@@ -1709,6 +1845,32 @@ Item {
             commit(makeLink(current, selectionStart, selectionEnd));
         }
 
+        // Ticks or unticks the checkbox whose "[" is at pos.
+        function toggleTask(pos) {
+            const ch = current[pos + 1];
+            const src = current.slice(0, pos + 1) + (ch === " " ? "x" : " ") + current.slice(pos + 2);
+            commit({
+                src: src,
+                s: selectionStart,
+                e: selectionEnd
+            }, true);
+        }
+
+        // Re-renders when the cursor moves to another line, so the old line goes back to
+        // preview and the new one shows its markers. Skipped mid-selection so dragging and
+        // shift-selecting aren't interrupted.
+        function checkLines() {
+            if (!ready || !live || busy || inputMethodComposing || selectionStart !== selectionEnd)
+                return;
+            if (plain() !== current)
+                return;
+            const l = activeFocus ? lineAt(current, cursorPosition) : -1;
+            if (l === shownA && l === shownB)
+                return;
+            render(current, cursorPosition, cursorPosition);
+            lastPos = cursorPosition;
+        }
+
         textFormat: live ? TextEdit.RichText : TextEdit.PlainText
 
         onTextChanged: sync()
@@ -1721,6 +1883,9 @@ Item {
                 load(source);
         }
         onNoteIdChanged: load(source)
+        onCursorPositionChanged: lineCheck.restart()
+        onSelectionEndChanged: lineCheck.restart()
+        onActiveFocusChanged: lineCheck.restart()
 
         Component.onCompleted: {
             ready = true;
@@ -1753,6 +1918,87 @@ Item {
 
             interval: 0
             onTriggered: ed.regenerate()
+        }
+
+        Timer {
+            id: lineCheck
+
+            interval: 0
+            onTriggered: ed.checkLines()
+        }
+
+        Repeater {
+            model: ed.marks
+
+            delegate: Item {
+                id: mk
+
+                required property var modelData
+
+                readonly property string kind: modelData.kind
+                readonly property int span: kind === "todo" || kind === "done" ? 3 : 0
+                // Re-measured whenever the editor reflows.
+                readonly property rect r: {
+                    ed.width;
+                    ed.contentHeight;
+                    return ed.positionToRectangle(modelData.pos);
+                }
+                readonly property rect rSpan: {
+                    ed.width;
+                    ed.contentHeight;
+                    return ed.positionToRectangle(modelData.pos + span);
+                }
+                readonly property rect rEnd: {
+                    ed.width;
+                    ed.contentHeight;
+                    return ed.positionToRectangle(modelData.end);
+                }
+
+                x: kind === "rule" ? 0 : kind === "bullet" ? r.x - ed.listIndent : r.x
+                y: r.y
+                width: kind === "rule" ? ed.width : kind === "quote" ? 3 : kind === "bullet" ? ed.listIndent : Math.max(rSpan.x - r.x, r.height)
+                height: kind === "quote" ? rEnd.y + rEnd.height - r.y : r.height
+
+                Rectangle {
+                    visible: mk.kind === "bullet"
+                    anchors.centerIn: parent
+                    width: 6
+                    height: 6
+                    radius: 3
+                    color: ed.accentColour
+                }
+
+                Rectangle {
+                    visible: mk.kind === "quote"
+                    anchors.fill: parent
+                    radius: width / 2
+                    color: ed.dimColour
+                }
+
+                Rectangle {
+                    visible: mk.kind === "rule"
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width
+                    height: 1
+                    color: ed.dimColour
+                }
+
+                MaterialIcon {
+                    visible: mk.kind === "todo" || mk.kind === "done"
+                    anchors.centerIn: parent
+                    text: mk.kind === "done" ? "check_box" : "check_box_outline_blank"
+                    fill: mk.kind === "done" ? 1 : 0
+                    color: ed.accentColour
+                    fontStyle: Tokens.font.icon.small
+
+                    CustomMouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -Tokens.padding.extraSmall
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: ed.toggleTask(mk.modelData.pos)
+                    }
+                }
+            }
         }
     }
 }
