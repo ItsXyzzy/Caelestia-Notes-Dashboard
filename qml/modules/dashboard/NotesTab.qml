@@ -31,7 +31,98 @@ Item {
             if (words.every(w => hay.includes(w)))
                 out.push(i);
         }
+        // Pinned notes float to the top, otherwise newest first.
+        return out.filter(i => root.notes[i].pinned).concat(out.filter(i => !root.notes[i].pinned));
+    }
+    readonly property var queryWords: root.query.toLowerCase().split(/\s+/).filter(w => w.length > 0)
+
+    // Note colours are M3 roles, so they follow the wallpaper scheme. "" is no colour.
+    readonly property var noteColours: ["", "primary", "secondary", "tertiary", "error"]
+
+    function containerOf(c: string): color {
+        switch (c) {
+        case "primary":
+            return Colours.palette.m3primaryContainer;
+        case "secondary":
+            return Colours.palette.m3secondaryContainer;
+        case "tertiary":
+            return Colours.palette.m3tertiaryContainer;
+        case "error":
+            return Colours.palette.m3errorContainer;
+        }
+        return Colours.tPalette.m3surfaceContainerHighest;
+    }
+
+    // The role's main colour, for swatches: containers are too dark to tell apart on a
+    // dark scheme.
+    function accentOf(c: string): color {
+        switch (c) {
+        case "primary":
+            return Colours.palette.m3primary;
+        case "secondary":
+            return Colours.palette.m3secondary;
+        case "tertiary":
+            return Colours.palette.m3tertiary;
+        case "error":
+            return Colours.palette.m3error;
+        }
+        return "transparent";
+    }
+
+    function onContainerOf(c: string): color {
+        switch (c) {
+        case "primary":
+            return Colours.palette.m3onPrimaryContainer;
+        case "secondary":
+            return Colours.palette.m3onSecondaryContainer;
+        case "tertiary":
+            return Colours.palette.m3onTertiaryContainer;
+        case "error":
+            return Colours.palette.m3onErrorContainer;
+        }
+        return Colours.palette.m3onSurface;
+    }
+
+    // Wraps search matches in bold + underline for the list (Text.StyledText).
+    function mark(str: string): string {
+        const esc = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        const low = str.toLowerCase();
+        const hit = new Array(str.length).fill(false);
+        for (const w of root.queryWords) {
+            let i = low.indexOf(w);
+            while (i >= 0) {
+                for (let k = i; k < i + w.length; k++)
+                    hit[k] = true;
+                i = low.indexOf(w, i + w.length);
+            }
+        }
+        let out = "";
+        let i = 0;
+        while (i < str.length) {
+            let j = i + 1;
+            while (j < str.length && hit[j] === hit[i])
+                j++;
+            const seg = esc(str.slice(i, j));
+            out += hit[i] ? `<b><u>${seg}</u></b>` : seg;
+            i = j;
+        }
         return out;
+    }
+
+    // While searching, the list snippet starts near the first match in the body.
+    function searchSnippet(body: string): string {
+        const text = root.snippet(body);
+        const low = text.toLowerCase();
+        let at = -1;
+        for (const w of root.queryWords) {
+            const i = low.indexOf(w);
+            if (i >= 0 && (at < 0 || i < at))
+                at = i;
+        }
+        if (at <= 20)
+            return text;
+        const from = text.lastIndexOf(" ", at - 15);
+        return "\u2026" + text.slice(from < 0 ? at - 15 : from + 1);
     }
 
     // A deleted note waits here for a few seconds so it can be undone before its file goes.
@@ -113,6 +204,8 @@ Item {
         let hasTitle = false;
         let created = 0;
         let updated = 0;
+        let pinned = false;
+        let colour = "";
 
         const m = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text);
         if (m) {
@@ -126,6 +219,10 @@ Item {
                     created = Date.parse(root.unquote(kv[2])) || 0;
                 } else if (kv && kv[1] === "updated") {
                     updated = Date.parse(root.unquote(kv[2])) || 0;
+                } else if (kv && kv[1] === "pinned") {
+                    pinned = /^true$/i.test(root.unquote(kv[2]));
+                } else if (kv && kv[1] === "colour") {
+                    colour = root.noteColours.includes(root.unquote(kv[2])) ? root.unquote(kv[2]) : "";
                 } else {
                     extra.push(line);
                 }
@@ -148,12 +245,19 @@ Item {
             body,
             created,
             updated,
+            pinned,
+            colour,
             extra
         };
     }
 
     function serialise(note: var): string {
-        const head = [`title: ${JSON.stringify(note.title)}`, `created: ${new Date(note.created).toISOString()}`, `updated: ${new Date(note.updated).toISOString()}`].concat(note.extra || []);
+        const head = [`title: ${JSON.stringify(note.title)}`, `created: ${new Date(note.created).toISOString()}`, `updated: ${new Date(note.updated).toISOString()}`];
+        if (note.pinned)
+            head.push("pinned: true");
+        if (note.colour)
+            head.push(`colour: ${note.colour}`);
+        head.push(...(note.extra || []));
         return `---\n${head.join("\n")}\n---\n${note.body}`;
     }
 
@@ -231,6 +335,8 @@ Item {
                 body: n.body !== undefined ? String(n.body) : "",
                 created: Number(n.id) || updated,
                 updated,
+                pinned: false,
+                colour: "",
                 extra: []
             };
         });
@@ -255,6 +361,8 @@ Item {
             body: "",
             created: now,
             updated: now,
+            pinned: false,
+            colour: "",
             extra: []
         };
         root.clearSearch();
@@ -313,6 +421,18 @@ Item {
         });
         root.notes = arr;
         root.markDirty(arr[root.selectedIndex].id);
+    }
+
+    // For pin and colour: saved, but doesn't count as an edit.
+    function setField(index: int, field: string, value: var): void {
+        if (index < 0 || index >= root.notes.length)
+            return;
+        const arr = root.notes.slice();
+        arr[index] = Object.assign({}, arr[index], {
+            [field]: value
+        });
+        root.notes = arr;
+        root.markDirty(arr[index].id);
     }
 
     Process {
@@ -517,6 +637,10 @@ Item {
                                 readonly property bool first: index === 0
                                 readonly property bool last: index === root.visibleIdx.length - 1
                                 readonly property bool active: itemArea.containsMouse || deleteArea.containsMouse
+                                readonly property string tone: note.colour || ""
+                                // Text colour that sits on this item's background.
+                                readonly property color fg: selected ? (tone ? root.onContainerOf(tone) : Colours.palette.m3onSecondaryContainer) : Colours.palette.m3onSurface
+                                readonly property color fgVariant: selected ? fg : Colours.palette.m3onSurfaceVariant
 
                                 // Expressive list shapes: extra small at rest, medium on hover,
                                 // large when pressed or selected.
@@ -531,7 +655,16 @@ Item {
                                 bottomLeftRadius: last ? outerRadius : shapeRadius
                                 bottomRightRadius: last ? outerRadius : shapeRadius
 
-                                color: selected ? Colours.palette.m3secondaryContainer : active ? Colours.tPalette.m3surfaceContainerHighest : Colours.tPalette.m3surfaceContainerHigh
+                                color: {
+                                    const base = selected ? Colours.palette.m3secondaryContainer : active ? Colours.tPalette.m3surfaceContainerHighest : Colours.tPalette.m3surfaceContainerHigh;
+                                    if (!tone)
+                                        return base;
+                                    return selected ? root.containerOf(tone) : Qt.tint(base, Qt.alpha(root.containerOf(tone), active ? 0.6 : 0.45));
+                                }
+
+                                Behavior on color {
+                                    CAnim {}
+                                }
                                 scale: itemArea.pressed ? 0.97 : 1
 
                                 Behavior on topLeftRadius {
@@ -577,13 +710,22 @@ Item {
                                         Layout.fillWidth: true
                                         spacing: Tokens.spacing.small
 
+                                        MaterialIcon {
+                                            visible: noteItem.note.pinned === true
+                                            text: "push_pin"
+                                            fill: 1
+                                            fontStyle: Tokens.font.icon.small
+                                            color: noteItem.selected ? noteItem.fg : Colours.palette.m3primary
+                                        }
+
                                         StyledText {
                                             Layout.fillWidth: true
                                             elide: Text.ElideRight
-                                            text: noteItem.note.title || Tr.tr("Untitled")
+                                            textFormat: root.queryWords.length > 0 ? Text.StyledText : Text.PlainText
+                                            text: root.queryWords.length > 0 ? root.mark(noteItem.note.title || Tr.tr("Untitled")) : (noteItem.note.title || Tr.tr("Untitled"))
                                             // Emphasized type marks the selected note.
                                             font: Tokens.font.body.builders.large.weight(noteItem.selected ? Font.DemiBold : Font.Normal).build()
-                                            color: noteItem.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
+                                            color: noteItem.fg
                                         }
 
                                         // The date and the delete button share a slot: the date at
@@ -618,7 +760,7 @@ Item {
                                                 scale: opacity === 1 ? 1 : 0.6
                                                 text: "close"
                                                 fontStyle: Tokens.font.icon.medium
-                                                color: deleteArea.containsMouse ? Colours.palette.m3error : noteItem.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
+                                                color: deleteArea.containsMouse ? Colours.palette.m3error : noteItem.fgVariant
 
                                                 Behavior on opacity {
                                                     Anim {
@@ -653,9 +795,15 @@ Item {
                                         elide: Text.ElideRight
                                         wrapMode: Text.WordWrap
                                         maximumLineCount: 2
-                                        text: root.snippet(noteItem.note.body) || Tr.tr("No additional text")
+                                        textFormat: root.queryWords.length > 0 ? Text.StyledText : Text.PlainText
+                                        text: {
+                                            if (root.queryWords.length === 0)
+                                                return root.snippet(noteItem.note.body) || Tr.tr("No additional text");
+                                            const t = root.searchSnippet(noteItem.note.body);
+                                            return t ? root.mark(t) : Tr.tr("No additional text");
+                                        }
                                         font: Tokens.font.body.small
-                                        color: noteItem.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
+                                        color: noteItem.fgVariant
                                     }
                                 }
 
@@ -788,7 +936,11 @@ Item {
             Layout.fillHeight: true
 
             radius: Tokens.rounding.extraLarge
-            color: Colours.tPalette.m3surfaceContainerLowest
+            color: root.selectedNote && root.selectedNote.colour ? Qt.tint(Colours.tPalette.m3surfaceContainerLowest, Qt.alpha(root.containerOf(root.selectedNote.colour), 0.3)) : Colours.tPalette.m3surfaceContainerLowest
+
+            Behavior on color {
+                CAnim {}
+            }
 
             ColumnLayout {
                 id: editorCol
@@ -805,6 +957,7 @@ Item {
                 property var trackedId: root.selectedNote ? root.selectedNote.id : null
                 onTrackedIdChanged: {
                     switchAnim.restart();
+                    overline.picking = false;
                 }
 
                 SequentialAnimation {
@@ -840,13 +993,111 @@ Item {
                     }
                 }
 
-                // Overline: when it was edited.
-                StyledText {
+                // Overline: when it was edited, then colour and pin controls.
+                RowLayout {
+                    id: overline
+
+                    property bool picking: false
+
                     Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    text: root.selectedNote ? Tr.tr("Edited %1").arg(root.stamp(root.selectedNote.updated)) : ""
-                    font: Tokens.font.label.builders.large.weight(Font.Bold).capitalisation(Font.AllUppercase).letterSpacing(1).build()
-                    color: Colours.palette.m3tertiary
+                    spacing: Tokens.spacing.extraSmall
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        text: root.selectedNote ? Tr.tr("Edited %1").arg(root.stamp(root.selectedNote.updated)) : ""
+                        font: Tokens.font.label.builders.large.weight(Font.Bold).capitalisation(Font.AllUppercase).letterSpacing(1).build()
+                        color: Colours.palette.m3tertiary
+                    }
+
+                    // Swatches slide out to the left of the palette button.
+                    Row {
+                        spacing: Tokens.spacing.extraSmall
+                        visible: opacity > 0
+                        opacity: overline.picking ? 1 : 0
+                        scale: overline.picking ? 1 : 0.8
+                        transformOrigin: Item.Right
+
+                        Behavior on opacity {
+                            Anim {
+                                type: Anim.FastEffects
+                            }
+                        }
+
+                        Behavior on scale {
+                            Anim {
+                                type: Anim.FastSpatial
+                            }
+                        }
+
+                        Repeater {
+                            model: root.noteColours
+
+                            delegate: Item {
+                                id: swatch
+
+                                required property string modelData
+                                readonly property bool current: root.selectedNote !== null && (root.selectedNote.colour || "") === modelData
+
+                                implicitWidth: 28
+                                implicitHeight: 28
+
+                                StyledRect {
+                                    anchors.centerIn: parent
+                                    width: swatchArea.containsMouse ? 26 : 22
+                                    height: width
+                                    radius: swatch.current ? Tokens.rounding.small : width / 2
+                                    color: root.accentOf(swatch.modelData)
+                                    border.width: swatch.modelData && !swatch.current ? 0 : 2
+                                    border.color: swatch.current ? Colours.palette.m3onSurface : Colours.palette.m3outline
+
+                                    Behavior on width {
+                                        Anim {
+                                            type: Anim.FastSpatial
+                                        }
+                                    }
+
+                                    Behavior on radius {
+                                        Anim {
+                                            type: Anim.FastSpatial
+                                        }
+                                    }
+
+                                    MaterialIcon {
+                                        anchors.centerIn: parent
+                                        visible: swatch.modelData === ""
+                                        text: "format_color_reset"
+                                        fontStyle: Tokens.font.icon.small
+                                        color: Colours.palette.m3onSurfaceVariant
+                                    }
+                                }
+
+                                CustomMouseArea {
+                                    id: swatchArea
+
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        root.setField(root.selectedIndex, "colour", swatch.modelData);
+                                        overline.picking = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    ToggleIcon {
+                        icon: "palette"
+                        on: overline.picking
+                        onClicked: overline.picking = !overline.picking
+                    }
+
+                    ToggleIcon {
+                        icon: "push_pin"
+                        on: root.selectedNote !== null && root.selectedNote.pinned === true
+                        onClicked: root.setField(root.selectedIndex, "pinned", !(root.selectedNote && root.selectedNote.pinned))
+                    }
                 }
 
                 ColumnLayout {
@@ -991,6 +1242,7 @@ Item {
                         selectedTextColor: color
                         renderType: TextEdit.NativeRendering
                         persistentSelection: true
+                        highlightWords: root.queryWords
                         onEdited: text => root.updateSelected("body", text)
 
                         onCursorRectangleChanged: {
@@ -1181,6 +1433,45 @@ Item {
         }
     }
 
+    // Round icon button that fills in and takes the primary colour while on.
+    component ToggleIcon: Item {
+        id: ti
+
+        required property string icon
+        property bool on: false
+
+        signal clicked
+
+        implicitWidth: 36
+        implicitHeight: 36
+
+        StyledRect {
+            anchors.fill: parent
+            radius: ti.on ? Tokens.rounding.medium : height / 2
+            color: ti.on ? Colours.palette.m3primaryContainer : "transparent"
+
+            Behavior on radius {
+                Anim {
+                    type: Anim.FastSpatial
+                }
+            }
+        }
+
+        StateLayer {
+            radius: ti.on ? Tokens.rounding.medium : ti.height / 2
+            color: ti.on ? Colours.palette.m3onPrimaryContainer : Colours.palette.m3onSurface
+            onClicked: ti.clicked()
+        }
+
+        MaterialIcon {
+            anchors.centerIn: parent
+            text: ti.icon
+            fill: ti.on ? 1 : 0
+            color: ti.on ? Colours.palette.m3onPrimaryContainer : Colours.palette.m3onSurfaceVariant
+            fontStyle: Tokens.font.icon.medium
+        }
+    }
+
     component FormatButton: Item {
         id: fb
 
@@ -1241,6 +1532,23 @@ Item {
         property var marks: []
         property int shownA: -1
         property int shownB: -1
+        // Search words to highlight, and where they are in the note (capped).
+        property var highlightWords: []
+        readonly property var hits: {
+            const out = [];
+            const low = current.toLowerCase();
+            for (const w of highlightWords) {
+                let i = low.indexOf(w);
+                while (i >= 0 && out.length < 200) {
+                    out.push({
+                        s: i,
+                        e: i + w.length
+                    });
+                    i = low.indexOf(w, i + w.length);
+                }
+            }
+            return out;
+        }
         // Hanging indent for bullet and checkbox lines; the bullet dot sits in it.
         property real listIndent: 20
 
@@ -1925,6 +2233,37 @@ Item {
 
             interval: 0
             onTriggered: ed.checkLines()
+        }
+
+        // Search highlights, drawn as a tint over the matched text. Re-measured after every
+        // render too, since revealing or hiding markers moves text sideways.
+        Repeater {
+            model: ed.hits
+
+            delegate: Rectangle {
+                required property var modelData
+
+                readonly property rect a: {
+                    ed.width;
+                    ed.contentHeight;
+                    ed.marks;
+                    return ed.positionToRectangle(modelData.s);
+                }
+                readonly property rect b: {
+                    ed.width;
+                    ed.contentHeight;
+                    ed.marks;
+                    return ed.positionToRectangle(modelData.e);
+                }
+
+                visible: a.y === b.y && b.x > a.x
+                x: a.x
+                y: a.y
+                width: b.x - a.x
+                height: a.height
+                radius: 3
+                color: Qt.alpha(ed.accentColour, 0.28)
+            }
         }
 
         Repeater {

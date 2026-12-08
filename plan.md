@@ -10,6 +10,9 @@
 - [x] Undo on delete: snackbar for 5s, file is only removed after that
 - [x] Obsidian-style live preview: markers hidden except on the cursor's line; bullets, checkboxes, quote bars and rules drawn in
 - [x] Clickable checkboxes
+- [x] Pin notes to the top (`pinned: true` in frontmatter)
+- [x] Note colours from M3 container roles (`colour:` in frontmatter), tinting the list item and editor
+- [x] Search matches highlighted in the list (snippet jumps to the first match) and in the editor
 
 ## Next
 - [ ] Quick capture: IPC call (`qs ipc call notes new`) bound to a Hyprland key that opens the dashboard on a new note.
@@ -18,9 +21,6 @@
 - [ ] Reminders with notifications. Same problem, the timer can't live in the tab. Needs an always-running
       service, missed-reminder catch-up on startup, and a date/time picker. Check what the notes/todos
       contributor is building first so this doesn't duplicate it.
-- [ ] Pin notes to the top
-- [ ] Note colours from M3 tonal palettes (follow the wallpaper scheme)
-- [ ] Highlight search matches in the list and editor
 - [ ] Move to Caelestia's plugin system when it lands (would make quick capture and reminders much cleaner)
 
 ## Skipped
