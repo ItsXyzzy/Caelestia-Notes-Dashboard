@@ -42,9 +42,9 @@ It installs into `~/.config/quickshell/caelestia`, copying the system config the
   are picked up when the tab reloads (restart the shell if they don't appear).
 - Coming from v1: your `notes_tab.json` is converted on first launch and kept as
   `notes_tab.json.bak`.
-- The body editor has an **Edit/Preview** toggle. Preview renders your note as markdown
-  (`**bold**`, `*italic*`, `` `code` ``, `# headings`, `- lists`, `[links](url)`) while
-  the note stays plain text on disk.
+- Markdown is styled as you type (`**bold**`, `*italic*`, `` `code` ``, `# headings`, `- lists`,
+  `[links](url)`), with a toolbar and Ctrl+B / Ctrl+I. The file on disk stays plain markdown.
+- Ctrl+F searches titles and bodies. Deleting a note gives you 5 seconds to undo it.
 - Only tested on Cachy with Hyprland.
 
 ## Manual install

@@ -13,34 +13,33 @@ import qs.utils
 Item {
     id: root
 
-    implicitWidth: 840
-    implicitHeight: 560
+    implicitWidth: 940
+    implicitHeight: 630
 
     property var notes: []
     property int selectedIndex: -1
     readonly property var selectedNote: root.selectedIndex >= 0 && root.selectedIndex < root.notes.length ? root.notes[root.selectedIndex] : null
 
-    property bool previewMode: false
-
-    // Single newlines become paragraph breaks so quick notes still render, but lists,
-    // headings and code blocks keep their own line breaks.
-    function previewMarkdown(body: string): string {
-        const listy = l => /^\s*([-*+]|\d+[.)])\s/.test(l) || /^\s*>/.test(l);
-        const lines = body.split("\n");
-        let fence = false;
-        let out = "";
-        for (let i = 0; i < lines.length; i++) {
-            const a = lines[i];
-            if (/^\s*```/.test(a))
-                fence = !fence;
-            out += a;
-            if (i === lines.length - 1)
-                break;
-            const b = lines[i + 1];
-            const tight = fence || /^\s*```/.test(a) || a.trim() === "" || b.trim() === "" || (listy(a) && listy(b)) || /^#{1,6}\s/.test(a);
-            out += tight ? "\n" : "\n\n";
+    // Search: every word in the query has to appear in the title or body.
+    property string query: ""
+    readonly property var visibleIdx: {
+        const words = root.query.toLowerCase().split(/\s+/).filter(w => w.length > 0);
+        const out = [];
+        for (let i = 0; i < root.notes.length; i++) {
+            const n = root.notes[i];
+            const hay = `${n.title}\n${n.body}`.toLowerCase();
+            if (words.every(w => hay.includes(w)))
+                out.push(i);
         }
         return out;
+    }
+
+    // A deleted note waits here for a few seconds so it can be undone before its file goes.
+    property var pendingDelete: null
+
+    function clearSearch(): void {
+        root.query = "";
+        searchInput.text = "";
     }
 
     // Display helpers for the list and editor. They only format text for the view.
@@ -243,7 +242,7 @@ Item {
 
     // Re-reads the folder, unless there are unsaved edits that a reload would clobber.
     function reload(): void {
-        if (loader.running || Object.keys(root.dirty).length > 0)
+        if (loader.running || root.pendingDelete || Object.keys(root.dirty).length > 0)
             return;
         loader.running = true;
     }
@@ -258,6 +257,7 @@ Item {
             updated: now,
             extra: []
         };
+        root.clearSearch();
         root.notes = [note, ...root.notes];
         root.selectedIndex = 0;
         root.markDirty(note.id);
@@ -266,13 +266,41 @@ Item {
     function deleteNote(index: int): void {
         if (index < 0 || index >= root.notes.length)
             return;
-        const id = root.notes[index].id;
+        root.finishDelete();
+        const note = root.notes[index];
         const arr = root.notes.slice();
         arr.splice(index, 1);
         root.notes = arr;
         root.selectedIndex = arr.length > 0 ? Math.min(index, arr.length - 1) : -1;
-        delete root.dirty[id];
-        Quickshell.execDetached(["rm", "-f", root.notePath(id)]);
+        delete root.dirty[note.id];
+        root.pendingDelete = {
+            note,
+            index
+        };
+        deleteTimer.restart();
+    }
+
+    function finishDelete(): void {
+        deleteTimer.stop();
+        if (!root.pendingDelete)
+            return;
+        Quickshell.execDetached(["rm", "-f", root.notePath(root.pendingDelete.note.id)]);
+        root.pendingDelete = null;
+    }
+
+    function undoDelete(): void {
+        deleteTimer.stop();
+        const p = root.pendingDelete;
+        if (!p)
+            return;
+        root.pendingDelete = null;
+        const arr = root.notes.slice();
+        const i = Math.min(p.index, arr.length);
+        arr.splice(i, 0, p.note);
+        root.notes = arr;
+        root.selectedIndex = i;
+        // Edits made just before the delete may not have reached the file yet.
+        root.markDirty(p.note.id);
     }
 
     function updateSelected(field: string, value: string): void {
@@ -318,8 +346,26 @@ Item {
             root.reload();
     }
 
+    Timer {
+        id: deleteTimer
+
+        interval: 5000
+        onTriggered: root.finishDelete()
+    }
+
+    Shortcut {
+        sequence: StandardKey.Find
+        onActivated: {
+            searchInput.forceActiveFocus();
+            searchInput.selectAll();
+        }
+    }
+
     Component.onCompleted: root.reload()
-    Component.onDestruction: root.flush()
+    Component.onDestruction: {
+        root.flush();
+        root.finishDelete();
+    }
 
     RowLayout {
         id: layout
@@ -335,7 +381,7 @@ Item {
             // inside the pane (inner = outer - padding).
             readonly property real groupRadius: Math.max(Tokens.rounding.extraSmall, radius - Tokens.padding.large)
 
-            Layout.preferredWidth: 280
+            Layout.preferredWidth: 300
             Layout.fillHeight: true
 
             radius: Tokens.rounding.extraLarge
@@ -355,15 +401,88 @@ Item {
                     StyledText {
                         Layout.fillWidth: true
                         text: Tr.tr("Notes")
-                        font: Tokens.font.headline.builders.medium.weight(Font.Bold).build()
+                        font: Tokens.font.headline.builders.medium.weight(Font.DemiBold).build()
                         color: Colours.palette.m3onSurface
                     }
 
                     StyledText {
                         Layout.fillWidth: true
-                        text: root.notes.length === 1 ? Tr.tr("1 note") : Tr.tr("%1 notes").arg(root.notes.length)
+                        text: root.query.length > 0 ? Tr.tr("%1 of %2").arg(root.visibleIdx.length).arg(root.notes.length) : root.notes.length === 1 ? Tr.tr("1 note") : Tr.tr("%1 notes").arg(root.notes.length)
                         font: Tokens.font.label.large
                         color: Colours.palette.m3onSurfaceVariant
+                    }
+                }
+
+                // Search pill. Ctrl+F focuses it, Esc clears it, Enter opens the top match.
+                StyledRect {
+                    Layout.fillWidth: true
+                    implicitHeight: 44
+                    radius: Tokens.rounding.full
+                    color: searchInput.activeFocus ? Colours.tPalette.m3surfaceContainerHighest : Colours.tPalette.m3surfaceContainerHigh
+
+                    Behavior on color {
+                        CAnim {}
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: Tokens.padding.large
+                        anchors.rightMargin: Tokens.padding.medium
+                        spacing: Tokens.spacing.small
+
+                        MaterialIcon {
+                            text: "search"
+                            fontStyle: Tokens.font.icon.medium
+                            color: searchInput.activeFocus ? Colours.palette.m3primary : Colours.palette.m3onSurfaceVariant
+
+                            Behavior on color {
+                                CAnim {}
+                            }
+                        }
+
+                        TextInput {
+                            id: searchInput
+
+                            Layout.fillWidth: true
+                            clip: true
+                            font: Tokens.font.body.medium
+                            color: Colours.palette.m3onSurface
+                            selectByMouse: true
+                            selectionColor: Qt.alpha(Colours.palette.m3primary, 0.4)
+                            selectedTextColor: color
+                            renderType: TextInput.NativeRendering
+                            onTextEdited: root.query = text
+
+                            Keys.onEscapePressed: root.clearSearch()
+                            Keys.onReturnPressed: {
+                                if (root.visibleIdx.length > 0) {
+                                    root.selectedIndex = root.visibleIdx[0];
+                                    bodyField.forceActiveFocus();
+                                }
+                            }
+
+                            StyledText {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: searchInput.text.length === 0
+                                text: Tr.tr("Search notes")
+                                font: searchInput.font
+                                color: Colours.palette.m3onSurfaceVariant
+                            }
+                        }
+
+                        MaterialIcon {
+                            visible: root.query.length > 0
+                            text: "close"
+                            fontStyle: Tokens.font.icon.small
+                            color: Colours.palette.m3onSurfaceVariant
+
+                            CustomMouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -Tokens.padding.small
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.clearSearch()
+                            }
+                        }
                     }
                 }
 
@@ -382,17 +501,21 @@ Item {
                         spacing: Tokens.spacing.extraSmall
 
                         Repeater {
-                            model: root.notes
+                            model: root.visibleIdx
 
                             delegate: StyledRect {
                                 id: noteItem
 
-                                required property var modelData
+                                // modelData is the note's index in root.notes; index is its
+                                // position in the filtered list.
+                                required property int modelData
                                 required property int index
 
-                                readonly property bool selected: index === root.selectedIndex
+                                readonly property int noteIndex: modelData
+                                readonly property var note: root.notes[noteIndex] ?? {}
+                                readonly property bool selected: noteIndex === root.selectedIndex
                                 readonly property bool first: index === 0
-                                readonly property bool last: index === root.notes.length - 1
+                                readonly property bool last: index === root.visibleIdx.length - 1
                                 readonly property bool active: itemArea.containsMouse || deleteArea.containsMouse
 
                                 // Expressive list shapes: extra small at rest, medium on hover,
@@ -457,9 +580,9 @@ Item {
                                         StyledText {
                                             Layout.fillWidth: true
                                             elide: Text.ElideRight
-                                            text: noteItem.modelData.title || Tr.tr("Untitled")
+                                            text: noteItem.note.title || Tr.tr("Untitled")
                                             // Emphasized type marks the selected note.
-                                            font: Tokens.font.body.builders.large.weight(noteItem.selected ? Font.Bold : Font.Medium).build()
+                                            font: Tokens.font.body.builders.large.weight(noteItem.selected ? Font.DemiBold : Font.Normal).build()
                                             color: noteItem.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
                                         }
 
@@ -474,7 +597,7 @@ Item {
 
                                                 anchors.right: parent.right
                                                 anchors.verticalCenter: parent.verticalCenter
-                                                text: root.stamp(noteItem.modelData.updated)
+                                                text: root.stamp(noteItem.note.updated)
                                                 font: Tokens.font.label.medium
                                                 color: Colours.palette.m3onSurfaceVariant
                                                 opacity: noteItem.active || noteItem.selected ? 0 : 1
@@ -519,7 +642,7 @@ Item {
                                                     anchors.margins: -Tokens.padding.small
                                                     hoverEnabled: true
                                                     cursorShape: Qt.PointingHandCursor
-                                                    onClicked: root.deleteNote(noteItem.index)
+                                                    onClicked: root.deleteNote(noteItem.noteIndex)
                                                 }
                                             }
                                         }
@@ -530,7 +653,7 @@ Item {
                                         elide: Text.ElideRight
                                         wrapMode: Text.WordWrap
                                         maximumLineCount: 2
-                                        text: root.snippet(noteItem.modelData.body) || Tr.tr("No additional text")
+                                        text: root.snippet(noteItem.note.body) || Tr.tr("No additional text")
                                         font: Tokens.font.body.small
                                         color: noteItem.selected ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
                                     }
@@ -542,7 +665,7 @@ Item {
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     z: -1
-                                    onClicked: root.selectedIndex = noteItem.index
+                                    onClicked: root.selectedIndex = noteItem.noteIndex
                                 }
                             }
                         }
@@ -568,6 +691,17 @@ Item {
                                 font: Tokens.font.body.medium
                                 color: Colours.palette.m3onSurfaceVariant
                             }
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            Layout.topMargin: Tokens.spacing.extraLarge
+                            visible: root.notes.length > 0 && root.visibleIdx.length === 0
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WordWrap
+                            text: Tr.tr("Nothing matches \u201c%1\u201d").arg(root.query)
+                            font: Tokens.font.body.medium
+                            color: Colours.palette.m3onSurfaceVariant
                         }
                     }
                 }
@@ -706,38 +840,13 @@ Item {
                     }
                 }
 
-                // Overline: when it was edited, and the Edit / Preview button group.
-                RowLayout {
+                // Overline: when it was edited.
+                StyledText {
                     Layout.fillWidth: true
-                    spacing: Tokens.spacing.small
-
-                    StyledText {
-                        Layout.fillWidth: true
-                        elide: Text.ElideRight
-                        text: root.selectedNote ? Tr.tr("Edited %1").arg(root.stamp(root.selectedNote.updated)) : ""
-                        font: Tokens.font.label.builders.large.weight(Font.Bold).capitalisation(Font.AllUppercase).letterSpacing(1).build()
-                        color: Colours.palette.m3tertiary
-                    }
-
-                    Row {
-                        spacing: Tokens.spacing.extraSmall
-
-                        ModeButton {
-                            first: true
-                            icon: "edit"
-                            label: Tr.tr("Edit")
-                            checked: !root.previewMode
-                            onClicked: root.previewMode = false
-                        }
-
-                        ModeButton {
-                            last: true
-                            icon: "visibility"
-                            label: Tr.tr("Preview")
-                            checked: root.previewMode
-                            onClicked: root.previewMode = true
-                        }
-                    }
+                    elide: Text.ElideRight
+                    text: root.selectedNote ? Tr.tr("Edited %1").arg(root.stamp(root.selectedNote.updated)) : ""
+                    font: Tokens.font.label.builders.large.weight(Font.Bold).capitalisation(Font.AllUppercase).letterSpacing(1).build()
+                    color: Colours.palette.m3tertiary
                 }
 
                 ColumnLayout {
@@ -750,7 +859,7 @@ Item {
                         Layout.fillWidth: true
                         clip: true
                         text: root.selectedNote ? root.selectedNote.title : ""
-                        font: Tokens.font.headline.builders.large.weight(Font.Bold).build()
+                        font: Tokens.font.headline.builders.large.weight(Font.DemiBold).build()
                         color: Colours.palette.m3onSurface
                         selectByMouse: true
                         selectionColor: Qt.alpha(Colours.palette.m3primary, 0.4)
@@ -770,16 +879,22 @@ Item {
                     }
 
                     // Editorial rule under the title. Grows to full width while the title has
-                    // focus, so it doubles as the focus indicator.
-                    StyledRect {
+                    // focus, so it doubles as the focus indicator. The wrapper has no implicit
+                    // width, so the rule can't feed its own width back into the layout.
+                    Item {
+                        Layout.fillWidth: true
                         implicitHeight: Tokens.padding.extraSmall
-                        implicitWidth: titleField.activeFocus ? parent.width : Tokens.spacing.extraLarge * 2
-                        radius: Tokens.rounding.full
-                        color: titleField.activeFocus ? Colours.palette.m3primary : Colours.palette.m3outlineVariant
 
-                        Behavior on implicitWidth {
-                            Anim {
-                                type: Anim.DefaultSpatial
+                        StyledRect {
+                            height: parent.height
+                            width: titleField.activeFocus ? parent.width : Tokens.spacing.extraLarge * 2
+                            radius: Tokens.rounding.full
+                            color: titleField.activeFocus ? Colours.palette.m3primary : Colours.palette.m3outlineVariant
+
+                            Behavior on width {
+                                Anim {
+                                    type: Anim.DefaultSpatial
+                                }
                             }
                         }
                     }
@@ -791,15 +906,6 @@ Item {
                     implicitHeight: toolRow.implicitHeight + Tokens.padding.extraSmall * 2
                     radius: Tokens.rounding.full
                     color: Colours.tPalette.m3surfaceContainer
-                    enabled: !root.previewMode
-                    opacity: enabled ? 1 : 0.38
-
-                    Behavior on opacity {
-                        Anim {
-                            type: Anim.FastEffects
-                        }
-                    }
-
                     Row {
                         id: toolRow
 
@@ -864,7 +970,7 @@ Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     contentWidth: width
-                    contentHeight: root.previewMode ? preview.implicitHeight : bodyField.implicitHeight
+                    contentHeight: bodyField.implicitHeight
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
 
@@ -872,7 +978,6 @@ Item {
                         id: bodyField
 
                         width: parent.width
-                        visible: !root.previewMode
                         source: root.selectedNote ? root.selectedNote.body : ""
                         noteId: root.selectedNote ? root.selectedNote.id : null
                         dimColour: Colours.palette.m3outline
@@ -904,18 +1009,6 @@ Item {
                             font: bodyField.font
                             color: Colours.palette.m3onSurfaceVariant
                         }
-                    }
-
-                    StyledText {
-                        id: preview
-
-                        width: parent.width
-                        visible: root.previewMode
-                        text: root.selectedNote ? root.previewMarkdown(root.selectedNote.body) : ""
-                        textFormat: Text.MarkdownText
-                        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                        font: Tokens.font.body.large
-                        color: Colours.palette.m3onSurface
                     }
                 }
 
@@ -1015,6 +1108,79 @@ Item {
         }
     }
 
+    // Snackbar for undoing a delete. Slides up from the bottom edge.
+    StyledRect {
+        id: snackbar
+
+        readonly property bool shown: root.pendingDelete !== null
+
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: shown ? Tokens.padding.large : -height
+        z: 10
+        visible: opacity > 0
+        opacity: shown ? 1 : 0
+
+        implicitWidth: snackRow.implicitWidth + Tokens.padding.large + Tokens.padding.small
+        implicitHeight: 48
+        radius: Tokens.rounding.medium
+        color: Colours.palette.m3inverseSurface
+
+        Behavior on anchors.bottomMargin {
+            Anim {
+                type: Anim.DefaultSpatial
+            }
+        }
+
+        Behavior on opacity {
+            Anim {
+                type: Anim.FastEffects
+            }
+        }
+
+        Elevation {
+            anchors.fill: parent
+            radius: snackbar.radius
+            z: -1
+            level: 3
+        }
+
+        RowLayout {
+            id: snackRow
+
+            anchors.left: parent.left
+            anchors.leftMargin: Tokens.padding.large
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Tokens.spacing.large
+
+            StyledText {
+                text: Tr.tr("Note deleted")
+                font: Tokens.font.body.medium
+                color: Colours.palette.m3inverseOnSurface
+            }
+
+            Item {
+                implicitWidth: undoLabel.implicitWidth + Tokens.padding.medium * 2
+                implicitHeight: 36
+
+                StateLayer {
+                    radius: Tokens.rounding.full
+                    color: Colours.palette.m3inversePrimary
+                    onClicked: root.undoDelete()
+                }
+
+                StyledText {
+                    id: undoLabel
+
+                    anchors.centerIn: parent
+                    text: Tr.tr("Undo")
+                    font: Tokens.font.label.builders.large.weight(Font.DemiBold).build()
+                    color: Colours.palette.m3inversePrimary
+                }
+            }
+        }
+    }
+
     component FormatButton: Item {
         id: fb
 
@@ -1045,86 +1211,6 @@ Item {
             text: fb.icon
             color: fbLayer.containsMouse ? Colours.palette.m3onSurface : Colours.palette.m3onSurfaceVariant
             fontStyle: Tokens.font.icon.medium
-        }
-    }
-
-    // One half of the connected Edit / Preview button group. The checked half fills with
-    // secondary container and morphs fully round; the unchecked half keeps tight inner corners.
-    component ModeButton: StyledRect {
-        id: mb
-
-        required property string icon
-        required property string label
-        property bool checked
-        property bool first
-        property bool last
-
-        signal clicked
-
-        readonly property real round: height / 2
-        readonly property real inner: mbArea.pressed ? Tokens.rounding.extraSmall : Tokens.rounding.small
-
-        implicitWidth: mbRow.implicitWidth + Tokens.padding.medium * 2
-        implicitHeight: mbRow.implicitHeight + Tokens.padding.small * 2
-
-        topLeftRadius: checked || first ? round : inner
-        bottomLeftRadius: checked || first ? round : inner
-        topRightRadius: checked || last ? round : inner
-        bottomRightRadius: checked || last ? round : inner
-
-        color: checked ? Colours.palette.m3secondaryContainer : Colours.tPalette.m3surfaceContainer
-
-        Behavior on topLeftRadius {
-            Anim {
-                type: Anim.FastSpatial
-            }
-        }
-
-        Behavior on bottomLeftRadius {
-            Anim {
-                type: Anim.FastSpatial
-            }
-        }
-
-        Behavior on topRightRadius {
-            Anim {
-                type: Anim.FastSpatial
-            }
-        }
-
-        Behavior on bottomRightRadius {
-            Anim {
-                type: Anim.FastSpatial
-            }
-        }
-
-        StateLayer {
-            id: mbArea
-
-            color: mb.checked ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurface
-            onClicked: mb.clicked()
-        }
-
-        Row {
-            id: mbRow
-
-            anchors.centerIn: parent
-            spacing: Tokens.spacing.extraSmall
-
-            MaterialIcon {
-                anchors.verticalCenter: parent.verticalCenter
-                text: mb.icon
-                fill: mb.checked ? 1 : 0
-                fontStyle: Tokens.font.icon.small
-                color: mb.checked ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
-            }
-
-            StyledText {
-                anchors.verticalCenter: parent.verticalCenter
-                text: mb.label
-                font: Tokens.font.label.builders.large.weight(mb.checked ? Font.Bold : Font.Medium).build()
-                color: mb.checked ? Colours.palette.m3onSecondaryContainer : Colours.palette.m3onSurfaceVariant
-            }
         }
     }
 
