@@ -11,7 +11,9 @@ set -euo pipefail
 
 XDG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
 TARGET="$XDG_CONFIG/quickshell/caelestia"
-NOTES_DATA="${XDG_STATE_HOME:-$HOME/.local/state}/caelestia/notes_tab.json"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/caelestia"
+NOTES_DIR="$STATE_DIR/notes"
+LEGACY="$STATE_DIR/notes_tab.json"
 
 PURGE=0
 [ "${1:-}" = "--purge" ] && PURGE=1
@@ -44,12 +46,13 @@ if [ -f "$TARGET/modules/dashboard/NotesTab.qml" ]; then
     echo "  removed NotesTab.qml"
 fi
 
-if [ -f "$NOTES_DATA" ]; then
+if [ -d "$NOTES_DIR" ] || [ -f "$LEGACY" ] || [ -f "$LEGACY.bak" ]; then
     if [ "$PURGE" -eq 1 ]; then
-        rm -f "$NOTES_DATA"
+        rm -rf "$NOTES_DIR"
+        rm -f "$LEGACY" "$LEGACY.bak"
         echo "  deleted your saved notes"
     else
-        echo "  kept your saved notes ($NOTES_DATA). Use --purge to delete them."
+        echo "  kept your saved notes ($NOTES_DIR). Use --purge to delete them."
     fi
 fi
 
